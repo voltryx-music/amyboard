@@ -21,6 +21,8 @@ helpers, so it can't be stubbed out).
 """
 
 import argparse
+import ast
+import math
 import os
 import sys
 
@@ -150,13 +152,86 @@ def load_amy(amy_path):
     return amy, fm
 
 
-def convert(voice, amy, fm):
-    """One 155-byte voice -> (name, wire string).
+# fm.py gets several things audibly wrong against Dexed (measured with
+# compare_dx7.py). Its engine, MSFA, is the reference for the maths here.
+
+_LOW_LEVELS = (0, 5, 9, 13, 17, 20, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41, 42,
+               43, 45, 46)
+
+
+def _scale_level(level):
+    level = min(99, level)
+    return level + 28 if level >= 20 else _LOW_LEVELS[level]
+
+
+def _env_level(level, output_level):
+    """EG level as MSFA tracks it, in units of 6 dB."""
+    raw = ((_scale_level(level) >> 1) << 6) + (_scale_level(output_level) << 5) - 4256
+    return max(16, raw) / 256
+
+
+def _stage_ms(rate, start, end, output_level):
+    """How long one operator envelope stage takes. fm.py's run ~1.7x fast."""
+    q = min(63, (min(99, rate) * 41) >> 6)
+    speed = (4 + (q & 3)) * 2 ** (8 + (q >> 2)) / 64 * 44100 / 2 ** 24
+    a, b = _env_level(start, output_level), _env_level(end, output_level)
+    if b <= a:                                  # falling: a straight line in dB
+        return (a - b) / speed * 1000
+    a = max(a, 1716 / 256)                      # rising: slows as it gets louder
+    ms = 0
+    while a < b:
+        a += (17 - math.floor(a)) * speed / 1000
+        ms += 1
+    return ms
+
+
+def _operator_freq(op, note):
+    """Ratio, or Hz for a fixed operator, with the DX7's detune. fm.py uses the
+    same detune in cents everywhere; on a DX7 it narrows up the keyboard. AMY
+    can only hold one ratio, so take the value for middle C."""
+    coarse, fine, detune, fixed = op[18], op[19], op[20] - 7, op[17]
+    if fixed:
+        return 10 ** ((coarse & 3) + fine / 100) * 2 ** (13457 * max(0, detune) / 2 ** 24)
+    ratio = ((coarse & 31) or 0.5) * (1 + fine / 100)
+    octaves = math.log2(440 * 2 ** ((note - 69) / 12) * ratio)
+    return ratio * 2 ** (0.0209 * math.exp(-0.396 * octaves) / 7 * octaves * detune)
+
+
+def correct_patch(patch, voice):
+    """Fix envelope timing, detune and pitch envelope in an fm.AMYPatch.
+    Returns the base frequency its ALGO oscillator needs."""
+    transpose = voice[144] - 24
+    for i, osc in enumerate(patch.oscs):        # OP6 first, in both
+        op = voice[i * 21:i * 21 + 21]
+        rates, levels = op[:4], op[4:8]
+        start = levels[3]
+        for k in range(4):
+            if k == 3 and levels[2] <= levels[3]:
+                # A voice that decays to nothing is usually let go on the way
+                # down. AMY's release takes a fixed time from wherever it has
+                # got to, so time it from the last level above the final one.
+                start = next((x for x in (levels[1], levels[0]) if x > levels[3]), start)
+            osc.amp_times[k + 1] = int(_stage_ms(rates[k], start, levels[k], op[16]))
+            start = levels[k]
+        osc.frequency = float(_operator_freq(op, 60 + transpose))
+    # AMY adds the pitch envelope to a log2 frequency but fm.py writes ratios, so
+    # "no change" (1.0) plays an octave up. Write octaves, lifted by a constant
+    # to stay positive, and take the constant back off the base frequency.
+    octaves = [math.log2(x) for x in patch.pitch_levels]
+    lift = max(1, math.ceil(1 - min(octaves)))
+    patch.pitch_levels = [float(lift + x) for x in octaves]
+    return 440 * 2 ** (transpose / 12 - lift)   # and fm.py ignores transpose
+
+
+def convert(voice, amy, fm, correct=True):
+    """One 155-byte voice -> (name, wire string). correct=False gives fm.py's
+    own conversion, wrong octave and all, for comparison.
 
     amy.send() would normally reach for the c_amy module, which isn't built on
     a plain desktop install, so route it into the patch log instead -- the same
     trick amy.start_store_patch() uses."""
     patch = fm.AMYPatch.from_dx7(fm.DX7Patch.from_bytestream(bytearray(voice)))
+    base = correct_patch(patch, voice) if correct else None
     saved = amy.override_send
     amy.override_send = lambda m: None
     try:
@@ -165,7 +240,43 @@ def convert(voice, amy, fm):
         wire = amy.retrieve_patch()
     finally:
         amy.override_send = saved
+    if base is not None:
+        head, algo, osc0 = wire.partition("v0w")
+        if osc0.count("f440,") != 1:
+            raise ValueError("unexpected patch format from fm.py")
+        # fm.py starts the operators a quarter cycle in. Dexed starts them at
+        # zero, which changes the tone whenever a modulator runs at an even
+        # multiple of its carrier. Oscillator 1 is the LFO: leave that alone.
+        ops, lfo, rest = head.partition("v1w")
+        wire = (ops.replace("P0.25", "P0") + lfo + rest + algo
+                + osc0.replace("f440,", "f%.6g," % base))
     return clean_name(patch.name), wire
+
+
+def fix_lfo_wave(voice):
+    """Some files hold LFO waveforms 6 or 7, which the DX7 doesn't have and
+    fm.py rejects. If the LFO has no pitch or amp depth its waveform can't be
+    heard, so swap in a triangle; otherwise leave the voice to be skipped."""
+    if voice[142] > 5 and voice[139] == 0 and voice[140] == 0:
+        voice = bytearray(voice)
+        voice[142] = 0
+    return bytes(voice)
+
+
+def reserved_names(paths):
+    """Names already used by other bank modules, so ours can avoid them:
+    presets.py saves selections by name, so a clash is ambiguous."""
+    names = set()
+    for p in paths:
+        with open(p, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Tuple) and len(node.elts) == 2:
+                for e in node.elts:
+                    if isinstance(e, ast.Constant) and isinstance(e.value, str):
+                        names.add(e.value)
+                        break
+    return names
 
 
 def clean_name(name, fallback="Voice"):
@@ -191,7 +302,7 @@ def unique(name, seen):
 # ---------------------------------------------------------------- output
 
 HEADER = '''\
-# dx7_bank.py -- generated by syx_to_amy.py, do not edit by hand.
+# %s.py -- generated by syx_to_amy.py, do not edit by hand.
 #
 # Sources:
 %s#
@@ -199,8 +310,8 @@ HEADER = '''\
 # osc 0 is the ALGO oscillator, osc 1 the LFO and oscs 2-7 the six operators.
 # Import it into a preset list:
 #
-#     import dx7_bank
-#     PRESETS = PRESETS + dx7_bank.PRESETS
+#     import %s
+#     PRESETS = PRESETS + %s.PRESETS
 
 import amy
 
@@ -225,7 +336,8 @@ PRESETS = [(name, dx7(wire)) for name, wire in BANK]
 def write_bank(out_path, entries, sources, num_voices):
     src_lines = "".join("#   %s\n" % s for s in sources)
     with open(out_path, "w", encoding="ascii", newline="\n") as f:
-        f.write(HEADER % (src_lines, num_voices, num_voices * 8))
+        module = os.path.splitext(os.path.basename(out_path))[0]
+        f.write(HEADER % (module, src_lines, module, module, num_voices, num_voices * 8))
         for name, wire in entries:
             f.write("    (%r,\n     %r),\n" % (name, wire))
         f.write(FOOTER)
@@ -255,6 +367,8 @@ def main(argv=None):
     ap.add_argument("--voices", type=int, default=4, help="polyphony in the generated loader (default: %(default)s)")
     ap.add_argument("--limit", type=int, default=0, help="stop after N voices (0 = no limit)")
     ap.add_argument("--list", action="store_true", help="just print what was found, write nothing")
+    ap.add_argument("--fix-lfo", action="store_true", help="repair invalid LFO waveforms where they are inaudible")
+    ap.add_argument("--reserve", nargs="*", default=[], metavar="BANK.py", help="other bank modules whose names to avoid")
     args = ap.parse_args(argv)
 
     files = collect_paths(args.paths)
@@ -265,13 +379,15 @@ def main(argv=None):
 
     entries = []
     sources = []
-    seen = set()
+    seen = reserved_names(args.reserve)
     for path in files:
         count = 0
         try:
             for voice in voices_in_file(path):
                 if args.limit and len(entries) >= args.limit:
                     break
+                if args.fix_lfo:
+                    voice = fix_lfo_wave(voice)
                 try:
                     name, wire = convert(voice, amy, fm)
                 except Exception as e:                       # one bad voice shouldn't stop the run

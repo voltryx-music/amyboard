@@ -1,0 +1,43 @@
+diff --git a/src/algorithms.c b/src/algorithms.c
+index cfde3ec..4d64049 100644
+--- a/src/algorithms.c
++++ b/src/algorithms.c
+@@ -327,6 +327,9 @@ SAMPLE render_algo(SAMPLE* buf, uint16_t osc, uint8_t core) {
+         if(AMY_IS_SET(synth[osc]->algo_source[op])
+            && synth[synth[osc]->algo_source[op]] != NULL
+            && synth[synth[osc]->algo_source[op]]->role == SYNTH_IS_ALGO_SOURCE) {
++            // Modulators run 4x hotter than operators heard directly, and that
++            // includes what they feed back (MSFA/Dexed, measured).
++            if (out_buf != buf)  feedback_level = SHIFTL(feedback_level, 2);
+             value = render_mod(in_buf, out_buf, synth[osc]->algo_source[op], feedback_level, osc, mod_amp);
+         } // If osc is not set, output has already been cleared.
+         if (out_buf == buf && value > max_value)  max_value = value;
+diff --git a/src/envelope.c b/src/envelope.c
+index aa96950..3a7f354 100644
+--- a/src/envelope.c
++++ b/src/envelope.c
+@@ -191,7 +191,7 @@ AMY_IRAM_ATTR SAMPLE compute_breakpoint_scale(uint16_t osc, uint8_t bp_set, uint
+                 float t_const = (t1 - t0) / S2F(log2_lut(mapped_current_level) - log2_lut(mapped_target_level));
+                 float my_t0 = -t_const * S2F(log2_lut(mapped_current_level));
+                 // This is the magic equation that shapes the DX7 attack envelopes.
+-                scale = DX7_LEVEL_TO_LINEAR_SAMP(MIN_LEVEL_S + ATTACK_RANGE_S * S2F(F2S(1.0f) - exp2_lut(-F2S((my_t0 + elapsed)/t_const))));
++                scale = DX7_LEVEL_TO_LINEAR_SAMP(MIN_LEVEL_S + ATTACK_RANGE_S * S2F(F2S(1.0f) - exp2_lut(-F2S((my_t0 + (float)(elapsed - t0))/t_const))));
+             } else {
+                 // TRUE_EXPONENTIAL or DX7 Decay (which is also regular true_exponential)
+                 v0 = MAX(v0, F2S(BREAKPOINT_EPS));
+diff --git a/src/oscillators.c b/src/oscillators.c
+index c385129..c75350e 100644
+--- a/src/oscillators.c
++++ b/src/oscillators.c
+@@ -815,6 +815,11 @@ SAMPLE render_fm_sine(SAMPLE* buf, uint16_t osc, SAMPLE* mod, SAMPLE feedback_le
+     // dx7_gain is the DX7 key/velocity scaling for this note (1 without it).
+     SAMPLE amp = MUL8_SS(F2S(msynth[osc]->amp * synth[osc]->dx7_gain), mod_amp);
+     SAMPLE last_amp = MUL8_SS(F2S(msynth[osc]->last_amp * synth[osc]->dx7_gain), mod_amp);
++    // As on a DX7, an operator feeds back its scaled output, not its raw sine.
++    // Full output level is amp 2.  fm.py sends 0.16 for feedback 7, which is
++    // 0.25 cycles at full level: hence 0.25 / 0.16 / 2.
++    if (feedback_level > 0)
++        feedback_level = MUL8_SS(feedback_level, F2S(0.78125f * msynth[osc]->amp * synth[osc]->dx7_gain));
+     SAMPLE max_value;
+     if (feedback_level > 0 && mod)
+         synth[osc]->phase = render_lut_fm_fb(buf, synth[osc]->phase, step,

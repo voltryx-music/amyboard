@@ -28,7 +28,7 @@
 
 import amyboard, amy, sequencer, tulip
 import gc, sys, math
-import dx7_bank
+import dx7_bank, analgset_bank
 
 # ------------------------------------------------------------------ settings
 
@@ -231,6 +231,7 @@ P_KEY, P_LABEL, P_KIND, P_LO, P_HI, P_DEF, P_DP, P_APPLY = range(8)
 #     dx7rom_bank    AMY's 128 ROM DX7 patches                 (generated)
 #     extras_bank    pianos and drum kits                      (generated)
 #     dx7_bank       your .syx voices, as wire strings         (generated)
+#     analgset_bank  ANALGSET.SYX, for comparing with Dexed    (generated)
 #
 # The generated three come from make_banks.py, which reads the names out of
 # AMY's patches.h; dx7_bank.py comes from syx_to_amy.py. custom_bank is first
@@ -240,7 +241,8 @@ P_KEY, P_LABEL, P_KIND, P_LO, P_HI, P_DEF, P_DP, P_APPLY = range(8)
 import bank
 import custom_bank, juno_bank, dx7rom_bank, extras_bank
 
-BANKS = (custom_bank, juno_bank, dx7rom_bank, extras_bank, dx7_bank)
+BANKS = (custom_bank, juno_bank, dx7rom_bank, extras_bank, dx7_bank,
+         analgset_bank)
 
 PRESETS = []
 for _b in BANKS:
