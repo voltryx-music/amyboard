@@ -8,6 +8,6 @@ Hardware, 3D-printable parts and software for my Amyboard setup.
 
 ## Software
 
-Python UI scripts will be added here separately.
+[Python UI scripts](software/) — a preset browser and a voice designer, with install steps.
 
 [Voltryx](https://voltryx.com/)
