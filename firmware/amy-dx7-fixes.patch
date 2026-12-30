@@ -6,8 +6,8 @@ index cfde3ec..4d64049 100644
          if(AMY_IS_SET(synth[osc]->algo_source[op])
             && synth[synth[osc]->algo_source[op]] != NULL
             && synth[synth[osc]->algo_source[op]]->role == SYNTH_IS_ALGO_SOURCE) {
-+            // Modulators run 4x hotter than operators heard directly, and that
-+            // includes what they feed back (MSFA/Dexed, measured).
++            // Modulators feed back at 4x the depth of operators heard directly
++            // (only algorithm 32 has one), as in Dexed's Mark I engine.
 +            if (out_buf != buf)  feedback_level = SHIFTL(feedback_level, 2);
              value = render_mod(in_buf, out_buf, synth[osc]->algo_source[op], feedback_level, osc, mod_amp);
          } // If osc is not set, output has already been cleared.
